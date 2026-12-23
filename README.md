@@ -4,7 +4,10 @@ Minimal Rust frpc: TCP proxies + token auth + reconnect, compatible with
 official frps (v1 wire protocol, yamux tcp_mux). Std only, no crates.
 Supports use_encryption (AES-128-CFB, PBKDF2-SHA1 key, salt "frp") and
 use_compression (snappy framing; encoder emits uncompressed chunks).
-Reads the same INI config as official frpc (`-c path`).
+Reads the same INI config as official frpc (`-c path`). Login hostname
+is read from `/proc/sys/kernel/hostname`; if that is empty or the factory
+default `OpenWrt` (identical on every router), the first proxy name is
+reported instead, falling back to `frpc-rust`.
 
 Build (mipsel musl static, zig cc linker, .cargo/config.toml included):
 ```sh

@@ -57,6 +57,21 @@ fn parse_cfg(path: &str) -> io::Result<Cfg> {
     })
 }
 
+fn hostname(cfg: &Cfg) -> String {
+    // Report the router's own hostname so frps shows which machine this is.
+    // OpenWrt's factory default "OpenWrt" is identical on every router, so
+    // fall back to the first proxy name (e.g. SH-AC2100-SSH -> SH-AC2100),
+    // then to "frpc-rust".
+    if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let h = s.trim();
+        if !h.is_empty() && h != "OpenWrt" { return h.to_string(); }
+    }
+    if let Some(p) = cfg.proxies.first() {
+        let n = p.name.strip_suffix("-SSH").unwrap_or(&p.name);
+        if !n.is_empty() { return n.to_string(); }
+    }
+    "frpc-rust".into()
+}
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 fn auth_key(token: &str, ts: i64) -> String { md5_hex(format!("{}{}", token, ts).as_bytes()) }
 fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
@@ -274,8 +289,8 @@ fn session(cfg: &Arc<Cfg>, run_id: &str) -> io::Result<()> {
     let mut conn = mux.open_stream()?;
     let ts = now();
     write_msg(&mut conn, b'o', &format!(
-        "{{\"version\":\"0.72.0\",\"hostname\":\"frpc-rust\",\"os\":\"linux\",\"arch\":\"mipsle\",\"user\":\"{}\",\"privilege_key\":\"{}\",\"timestamp\":{},\"run_id\":\"{}\",\"pool_count\":1}}",
-        esc(&cfg.user), auth_key(&cfg.token, ts), ts, esc(run_id)))?;
+        "{{\"version\":\"0.72.0\",\"hostname\":\"{}\",\"os\":\"linux\",\"arch\":\"mipsle\",\"user\":\"{}\",\"privilege_key\":\"{}\",\"timestamp\":{},\"run_id\":\"{}\",\"pool_count\":1}}",
+        esc(&hostname(cfg)), esc(&cfg.user), auth_key(&cfg.token, ts), ts, esc(run_id)))?;
     let mut plain_rd = conn.clone();
     let (typ, body) = read_msg(&mut plain_rd)?;
     if typ != b'1' { return Err(io::Error::new(io::ErrorKind::InvalidData, "expected LoginResp")); }
