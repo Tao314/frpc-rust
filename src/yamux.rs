@@ -15,6 +15,7 @@ type Window = Arc<(Mutex<i64>, Condvar)>;
 
 pub struct Session {
     writer: Mutex<TcpStream>,
+    shutdown_conn: TcpStream,
     streams: Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>,
     windows: Mutex<HashMap<u32, Window>>,
     next_id: AtomicU32,
@@ -32,8 +33,10 @@ fn frame(typ: u8, flags: u16, id: u32, len: u32) -> [u8; 12] {
 impl Session {
     pub fn new(mut conn: TcpStream) -> Arc<Self> {
         let writer_conn = conn.try_clone().expect("clone");
+        let shutdown_conn = conn.try_clone().expect("clone");
         let session = Arc::new(Session {
             writer: Mutex::new(writer_conn),
+            shutdown_conn,
             streams: Mutex::new(HashMap::new()),
             windows: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
@@ -87,6 +90,13 @@ impl Session {
             }
         });
         session
+    }
+
+    /// Force-close the underlying TCP connection. Used by the control
+    /// watchdog when the peer has gone silent (half-open connection):
+    /// this unblocks the reader thread and every stream read/write.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_conn.shutdown(std::net::Shutdown::Both);
     }
 
     fn write_raw(&self, hdr: &[u8], body: &[u8]) {

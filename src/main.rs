@@ -7,14 +7,24 @@ mod yamux;
 use crypto::*;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Timestamped log line to stderr (UTC+8 wall clock, HH:MM:SS).
+/// stderr is redirected to the configured log_file at startup when set.
+macro_rules! logln {
+    ($($arg:tt)*) => {{
+        let secs = (now() + 8 * 3600).rem_euclid(86400);
+        eprintln!("[{:02}:{:02}:{:02}] {}", secs / 3600, (secs / 60) % 60, secs % 60, format!($($arg)*));
+    }};
+}
 
 #[derive(Clone)]
 struct Proxy { name: String, remote_port: u16, local_ip: String, local_port: u16, enc: bool, comp: bool }
 #[derive(Clone)]
-struct Cfg { addr: String, port: u16, token: String, user: String, proxies: Vec<Proxy> }
+struct Cfg { addr: String, port: u16, token: String, user: String, log_file: String, proxies: Vec<Proxy> }
 
 fn parse_cfg(path: &str) -> io::Result<Cfg> {
     let text = std::fs::read_to_string(path)?;
@@ -38,7 +48,7 @@ fn parse_cfg(path: &str) -> io::Result<Cfg> {
     let mut proxies = Vec::new();
     for (name, m) in &sections {
         if name == "common" { continue; }
-        if get(m, "type") != "tcp" { eprintln!("[{}] skip non-tcp proxy", name); continue; }
+        if get(m, "type") != "tcp" { logln!("[{}] skip non-tcp proxy", name); continue; }
         proxies.push(Proxy {
             name: name.clone(),
             remote_port: get(m, "remote_port").parse().unwrap_or(0),
@@ -53,6 +63,7 @@ fn parse_cfg(path: &str) -> io::Result<Cfg> {
         port: get(&common, "server_port").parse().unwrap_or(7000),
         token: get(&common, "token"),
         user: get(&common, "user"),
+        log_file: get(&common, "log_file"),
         proxies,
     })
 }
@@ -73,6 +84,55 @@ fn hostname(cfg: &Cfg) -> String {
     "frpc-rust".into()
 }
 fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
+
+/// Redirect stderr to the configured log_file (append), like official frpc.
+/// The init scripts on the routers do not capture stderr, so without this
+/// the client-side disconnect reason is lost. No-op when unset/unwritable.
+fn setup_log(path: &str) {
+    if path.is_empty() { return; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" { fn dup2(oldfd: i32, newfd: i32) -> i32; }
+        match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(f) => unsafe {
+                if dup2(f.as_raw_fd(), 2) < 0 {
+                    logln!("log_file {}: dup2 failed, logging to stderr", path);
+                }
+                std::mem::forget(f);
+            },
+            Err(e) => logln!("log_file {}: {}, logging to stderr", path, e),
+        }
+    }
+}
+
+/// TCP keepalive so the kernel notices a dead NAT/CGNAT mapping even if
+/// application heartbeats are stuck. std has no API; call setsockopt.
+fn set_keepalive(tcp: &TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32; }
+        let fd = tcp.as_raw_fd();
+        // Linux: SOL_SOCKET=1 SO_KEEPALIVE=9; IPPROTO_TCP=6
+        // TCP_KEEPIDLE=4 TCP_KEEPINTVL=5 TCP_KEEPCNT=6
+        for (level, name, val) in [(1, 9, 1), (6, 4, 30), (6, 5, 10), (6, 6, 3)] {
+            unsafe { setsockopt(fd, level, name, &val, 4); }
+        }
+    }
+}
+
+/// Connect with a timeout so a dead route cannot hang reconnect for minutes.
+fn connect_timeout(addr: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last_err: Option<io::Error> = None;
+    for sa in (addr, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sa, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address")))
+}
 fn auth_key(token: &str, ts: i64) -> String { md5_hex(format!("{}{}", token, ts).as_bytes()) }
 fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
 fn json_str(json: &str, key: &str) -> String {
@@ -241,7 +301,7 @@ fn handle_work(cfg: Arc<Cfg>, run_id: String, key: [u8; 16], session: Arc<yamux:
         let (typ, body) = read_msg(&mut rd)?;
         if typ != b's' { return Err(io::Error::new(io::ErrorKind::InvalidData, "expected StartWorkConn")); }
         let err = json_str(&body, "error");
-        if !err.is_empty() { eprintln!("work conn error: {}", err); return Ok(()); }
+        if !err.is_empty() { logln!("work conn error: {}", err); return Ok(()); }
         let proxy_name = json_str(&body, "proxy_name");
         let proxy = cfg.proxies.iter().find(|p| p.name == proxy_name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown proxy"))?.clone();
@@ -278,14 +338,46 @@ fn handle_work(cfg: Arc<Cfg>, run_id: String, key: [u8; 16], session: Arc<yamux:
         }
         Ok(())
     })();
-    if let Err(e) = res { eprintln!("work conn: {}", e); }
+    if let Err(e) = res { logln!("work conn: {}", e); }
 }
 
 fn session(cfg: &Arc<Cfg>, run_id: &str) -> io::Result<()> {
     let key = derive_key(cfg.token.as_bytes());
-    let tcp = TcpStream::connect((cfg.addr.as_str(), cfg.port))?;
+    let tcp = connect_timeout(&cfg.addr, cfg.port, Duration::from_secs(10))?;
     tcp.set_nodelay(true).ok();
+    set_keepalive(&tcp);
     let mux = yamux::Session::new(tcp);
+    // Control-channel watchdog, armed before login so a half-open
+    // connection is caught at any stage. On CGNAT lines the NAT mapping
+    // can die silently: writes buffer up and reads block forever, so
+    // reconnect used to take minutes. Track the last control message
+    // (pong arrives every heartbeat); if nothing arrives for 90s,
+    // force-close the socket so the session ends and the main loop
+    // reconnects immediately.
+    let last_rx = Arc::new(AtomicU32::new(now() as u32));
+    let alive = Arc::new(AtomicBool::new(true));
+    struct AliveGuard(Arc<AtomicBool>);
+    impl Drop for AliveGuard {
+        fn drop(&mut self) { self.0.store(false, Ordering::Relaxed); }
+    }
+    let _alive_guard = AliveGuard(alive.clone());
+    {
+        let last_rx = last_rx.clone();
+        let alive = alive.clone();
+        let mux = mux.clone();
+        std::thread::spawn(move || {
+            while alive.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(5));
+                if !alive.load(Ordering::Relaxed) { break; }
+                let silent = now() - last_rx.load(Ordering::Relaxed) as i64;
+                if silent > 90 {
+                    logln!("control channel silent {}s (>90s), forcing reconnect", silent);
+                    mux.shutdown();
+                    break;
+                }
+            }
+        });
+    }
     let mut conn = mux.open_stream()?;
     let ts = now();
     write_msg(&mut conn, b'o', &format!(
@@ -298,7 +390,8 @@ fn session(cfg: &Arc<Cfg>, run_id: &str) -> io::Result<()> {
     if !err.is_empty() { return Err(io::Error::new(io::ErrorKind::PermissionDenied, err)); }
     let server_run_id = json_str(&body, "run_id");
     let run_id = if server_run_id.is_empty() { run_id.to_string() } else { server_run_id };
-    eprintln!("login ok, run_id={}", run_id);
+    last_rx.store(now() as u32, Ordering::Relaxed);
+    logln!("login ok, run_id={}", run_id);
     
     // control channel encrypted after login
     let iv = rand_iv();
@@ -311,27 +404,34 @@ fn session(cfg: &Arc<Cfg>, run_id: &str) -> io::Result<()> {
             "{{\"proxy_name\":\"{}\",\"proxy_type\":\"tcp\",\"use_encryption\":{},\"use_compression\":{},\"remote_port\":{}}}",
             esc(&name), p.enc, p.comp, p.remote_port))?;
     }
-    // heartbeat
+    // Heartbeat every 30s; the watchdog above expects a pong (or any
+    // control message) well within its 90s window.
     {
         let writer = writer.clone();
         let token = cfg.token.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(30));
-            let ts = now();
-            let mut w = writer.lock().unwrap();
-            if write_msg(&mut *w, b'h', &format!(
-                "{{\"privilege_key\":\"{}\",\"timestamp\":{}}}", auth_key(&token, ts), ts)).is_err() { break; }
+        let alive = alive.clone();
+        std::thread::spawn(move || {
+            while alive.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(30));
+                if !alive.load(Ordering::Relaxed) { break; }
+                let ts = now();
+                let mut w = writer.lock().unwrap();
+                if write_msg(&mut *w, b'h', &format!(
+                    "{{\"privilege_key\":\"{}\",\"timestamp\":{}}}", auth_key(&token, ts), ts)).is_err() { break; }
+            }
         });
     }
+    let result = (|| -> io::Result<()> {
     loop {
         let (typ, body) = read_msg(&mut reader)?;
+        last_rx.store(now() as u32, Ordering::Relaxed);
         match typ {
             b'2' => {
                 let err = json_str(&body, "error");
                 if err.is_empty() {
-                    eprintln!("[{}] proxy started, remote {}", json_str(&body, "proxy_name"), json_str(&body, "remote_addr"));
+                    logln!("[{}] proxy started, remote {}", json_str(&body, "proxy_name"), json_str(&body, "remote_addr"));
                 } else {
-                    eprintln!("[{}] proxy error: {}", json_str(&body, "proxy_name"), err);
+                    logln!("[{}] proxy error: {}", json_str(&body, "proxy_name"), err);
                 }
             }
             b'r' => {
@@ -341,27 +441,36 @@ fn session(cfg: &Arc<Cfg>, run_id: &str) -> io::Result<()> {
                 std::thread::spawn(move || handle_work(cfg, rid, key, mux));
             }
             b'4' => {} // pong
-            _ => eprintln!("unknown control msg type {}", typ as char),
+            _ => logln!("unknown control msg type {}", typ as char),
         }
     }
+    })();
+    mux.shutdown();
+    result
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = if args.len() > 2 && args[1] == "-c" { args[2].clone() }
         else { args.get(1).cloned().unwrap_or_else(|| "/var/etc/frp/frpc.conf".into()) };
-    let cfg = Arc::new(parse_cfg(&path).unwrap_or_else(|e| { eprintln!("config {}: {}", path, e); std::process::exit(1); }));
+    let cfg = Arc::new(parse_cfg(&path).unwrap_or_else(|e| { logln!("config {}: {}", path, e); std::process::exit(1); }));
     if cfg.addr.is_empty() || cfg.proxies.is_empty() {
-        eprintln!("config: missing server_addr or proxies");
+        logln!("config: missing server_addr or proxies");
         std::process::exit(1);
     }
-    eprintln!("frpc-rust -> {}:{} proxies={}", cfg.addr, cfg.port, cfg.proxies.len());
+    setup_log(&cfg.log_file);
+    logln!("frpc-rust -> {}:{} proxies={}", cfg.addr, cfg.port, cfg.proxies.len());
     let run_id = md5_hex(&rand_iv())[..16].to_string();
     let mut backoff = 1u64;
     loop {
-        match session(&cfg, &run_id) {
-            Ok(()) => {}
-            Err(e) => eprintln!("session ended: {}, reconnect in {}s", e, backoff),
+        let started = Instant::now();
+        let result = session(&cfg, &run_id);
+        // A session that stayed up a while was healthy: reconnect fast
+        // instead of keeping the backoff earned by earlier failures.
+        if started.elapsed() >= Duration::from_secs(60) { backoff = 1; }
+        if let Err(e) = result {
+            logln!("session ended after {}s: {}, reconnect in {}s",
+                   started.elapsed().as_secs(), e, backoff);
         }
         std::thread::sleep(Duration::from_secs(backoff));
         backoff = std::cmp::min(backoff * 2, 30);
